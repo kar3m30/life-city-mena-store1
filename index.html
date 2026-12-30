@@ -49,12 +49,38 @@ function toast(t){const el=document.getElementById('toast');el.textContent=t;el.
 let orderBusy=false;
 let pendingOrder=null;
 function closePayment(){document.getElementById('paymentOverlay').classList.add('hidden');pendingOrder=null;}
-function renderCustomerOrders(){
+const customerStatusLabels={pending:"طلبك قيد المراجعة",approved:"تم تأكيد طلبك بنجاح",rejected:"تم رفض الطلب",reupload:"يرجى إعادة رفع إثبات الدفع",confirmation:"يرجى إعادة تأكيد الطلب"};
+async function fetchCustomerOrderStatus(o){
+ const player=JSON.parse(localStorage.getItem('lc_store_player')||'null');
+ if(!player||!player.id)return;
+ const q=new URLSearchParams({code:o.code,server_id:player.id});
+ const response=await fetch('/api/order-status?'+q.toString(),{cache:'no-store'});
+ const data=await response.json();
+ if(response.ok&&data.success){o.status=data.order.status;o.status_label=data.order.status_label;o.can_reupload=data.order.can_reupload;o.can_confirm=data.order.can_confirm;}
+}
+async function renderCustomerOrders(){
  let items=[];try{items=JSON.parse(localStorage.getItem('lc_store_orders')||'[]')}catch(e){}
  const box=document.getElementById('customerOrders');
  if(!items.length){box.innerHTML='<div class="empty">لم تقم بإرسال أي طلب من هذا الجهاز حتى الآن.</div>';return;}
- box.innerHTML=items.map(o=>'<div class="customer-order"><b>'+String(o.code).replace(/[&<>"]/g,'')+'</b><small>'+String(o.product).replace(/[&<>"]/g,'')+' · '+String(o.price).replace(/[&<>"]/g,'')+'</small><small>الحالة: بانتظار مراجعة الإدارة</small></div>').join('');
+ const player=JSON.parse(localStorage.getItem('lc_store_player')||'null');
+ await Promise.all(items.map(async o=>{try{await fetchCustomerOrderStatus(o)}catch(e){}}));
+ localStorage.setItem('lc_store_orders',JSON.stringify(items));
+ box.innerHTML=items.map(o=>{
+  const status=o.status||'pending',label=o.status_label||customerStatusLabels[status]||customerStatusLabels.pending;
+  let action='';
+  if(status==='reupload')action='<label style="display:block;margin-top:10px;font-weight:800">إرفاق إثبات دفع جديد</label><input type="file" accept="image/jpeg,image/png,image/webp" data-proof-for="'+String(o.code).replace(/[^A-Za-z0-9-]/g,'')+'" style="width:100%;margin:6px 0"><button class="btn" type="button" data-reupload="'+String(o.code).replace(/[^A-Za-z0-9-]/g,'')+'">إعادة رفع الإثبات</button>';
+  if(status==='confirmation')action='<button class="btn" type="button" data-confirm-order="'+String(o.code).replace(/[^A-Za-z0-9-]/g,'')+'">تأكيد الطلب مرة أخرى</button>';
+  const color=status==='approved'?'#70d5a4':status==='rejected'?'#ff8da5':status==='reupload'||status==='confirmation'?'#ffd27a':'#8ed8f4';
+  return '<div class="customer-order"><b>'+String(o.code).replace(/[&<>"]/g,'')+'</b><small>'+String(o.product).replace(/[&<>"]/g,'')+' · '+String(o.price).replace(/[&<>"]/g,'')+'</small><div style="margin-top:8px;font-weight:900;color:'+color+'">'+label+'</div>'+action+'</div>';
+ }).join('');
 }
+document.getElementById('customerOrders').addEventListener('click',async e=>{
+ const confirmButton=e.target.closest('[data-confirm-order]');
+ if(confirmButton){const code=confirmButton.dataset.confirmOrder;confirmButton.disabled=true;confirmButton.textContent='جارٍ التأكيد...';try{const p=JSON.parse(localStorage.getItem('lc_store_player')||'null');const r=await fetch('/api/order-status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code,server_id:p.id,action:'confirm'})});const d=await r.json();if(!r.ok||!d.success)throw new Error(d.error||'تعذر تأكيد الطلب');toast('تمت إعادة تأكيد طلبك وإرساله للمراجعة.');await renderCustomerOrders();}catch(err){toast(err.message);confirmButton.disabled=false;confirmButton.textContent='تأكيد الطلب مرة أخرى';}return;}
+ const uploadButton=e.target.closest('[data-reupload]');
+ if(uploadButton){const code=uploadButton.dataset.reupload,input=document.querySelector('[data-proof-for="'+code+'"]'),file=input?.files?.[0];if(!file){toast('اختر صورة إثبات الدفع أولاً.');return;}if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>2*1024*1024){toast('ارفع صورة JPG أو PNG أو WEBP لا تتجاوز 2 ميجابايت.');return;}uploadButton.disabled=true;uploadButton.textContent='جارٍ رفع الإثبات...';try{const dataUrl=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(file)});const p=JSON.parse(localStorage.getItem('lc_store_player')||'null');const r=await fetch('/api/order-status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code,server_id:p.id,action:'reupload',proof:{mime:file.type,data:String(dataUrl).split(',')[1]}})});const d=await r.json();if(!r.ok||!d.success)throw new Error(d.error||'تعذر رفع الإثبات');toast('تم رفع الإثبات الجديد وإعادة الطلب للمراجعة.');await renderCustomerOrders();}catch(err){toast(err.message);uploadButton.disabled=false;uploadButton.textContent='إعادة رفع الإثبات';}}
+});
+
 function previewOrder(name,price,orderType,packageAmount,custom=false){
  if(!orderType){toast('باقات VIP ستُفعّل بعد اعتماد أسعارها.');return;}
  let player=null;try{player=JSON.parse(localStorage.getItem('lc_store_player')||'null')}catch(e){}
@@ -85,7 +111,7 @@ document.getElementById('paymentForm').addEventListener('submit',async e=>{
   let result={};try{result=await response.json()}catch(e){}
   if(!response.ok||!result.success)throw new Error(result.error||'تعذر إرسال الطلب.');
   let items=[];try{items=JSON.parse(localStorage.getItem('lc_store_orders')||'[]')}catch(e){}
-  items.unshift({code:result.order.order_code,product:pendingOrder.name,price:result.order.price});
+  items.unshift({code:result.order.order_code,product:pendingOrder.name,price:result.order.price,status:'pending',server_id:pendingOrder.player.id});
   localStorage.setItem('lc_store_orders',JSON.stringify(items.slice(0,30)));
   closePayment();renderCustomerOrders();toast('تم استلام طلبك '+result.order.order_code+' بنجاح. الطلب بانتظار مراجعة الإدارة.');
   go('orders');
